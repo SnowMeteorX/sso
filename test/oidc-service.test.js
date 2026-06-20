@@ -190,4 +190,334 @@ describe("OIDC 服務", () => {
     assert.equal(claims.sub, "subject");
     assert.equal(claims.iat, 1780876800);
   });
+
+  it("rejects response_type other than 'code'", () => {
+    const { service } = createService();
+
+    assert.throws(
+      () =>
+        service.validateAuthorizeRequest(
+          new URLSearchParams({
+            client_id: "openai-client",
+            redirect_uri: "https://auth.openai.com/oidc/callback",
+            response_type: "token",
+            scope: "openid email"
+          })
+        ),
+      /只支援.*authorization code flow/
+    );
+  });
+
+  it("rejects scope without openid", () => {
+    const { service } = createService();
+
+    assert.throws(
+      () =>
+        service.validateAuthorizeRequest(
+          new URLSearchParams({
+            client_id: "openai-client",
+            redirect_uri: "https://auth.openai.com/oidc/callback",
+            response_type: "code",
+            scope: "email profile"
+          })
+        ),
+      /scope 必.*包.*openid/
+    );
+  });
+
+  it("getUserInfo returns user claims for existing user", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    await inviteService.loginWithInvite({
+      email: "info@example.com",
+      displayName: "Alice Wonder",
+      inviteCode: "JOIN"
+    });
+
+    const userInfo = await service.getUserInfo("info@example.com");
+
+    assert.equal(userInfo.sub, "info@example.com");
+    assert.equal(userInfo.email, "info@example.com");
+    assert.equal(userInfo.email_verified, true);
+    assert.equal(userInfo.name, "Alice Wonder");
+    assert.equal(userInfo.given_name, "Alice");
+    assert.equal(userInfo.family_name, "Wonder");
+  });
+
+  it("getUserInfo throws for non-existent user", async () => {
+    const { service } = createService();
+
+    await assert.rejects(
+      () => service.getUserInfo("nobody@example.com"),
+      /找.*到.*用/
+    );
+  });
+
+  it("requirePrivateJwk throws when PRIVATE_JWK is not configured", () => {
+    const store = new MemoryStore();
+    const config = loadConfig({
+      ISSUER: "https://sso.example.com",
+      OIDC_CLIENT_ID: "openai-client",
+      OIDC_CLIENT_SECRET: "secret",
+      ALLOWED_REDIRECT_URIS: "https://auth.openai.com/oidc/callback",
+      ACCOUNT_DOMAIN: "example.com"
+    });
+    const service = new OidcService({ store, config });
+
+    assert.throws(
+      () => service.requirePrivateJwk(),
+      /缺.*必.*設.*PRIVATE_JWK/
+    );
+  });
+
+  it("requirePrivateJwk throws for invalid JSON", () => {
+    const store = new MemoryStore();
+    const config = loadConfig({
+      ISSUER: "https://sso.example.com",
+      OIDC_CLIENT_ID: "openai-client",
+      OIDC_CLIENT_SECRET: "secret",
+      ALLOWED_REDIRECT_URIS: "https://auth.openai.com/oidc/callback",
+      ACCOUNT_DOMAIN: "example.com",
+      PRIVATE_JWK: "not-valid-json"
+    });
+    const service = new OidcService({ store, config });
+
+    assert.throws(
+      () => service.requirePrivateJwk(),
+      /PRIVATE_JWK 必.*是.*效.*JSON/
+    );
+  });
+
+  it("requirePrivateJwk throws when kid is missing", () => {
+    const store = new MemoryStore();
+    const config = loadConfig({
+      ISSUER: "https://sso.example.com",
+      OIDC_CLIENT_ID: "openai-client",
+      OIDC_CLIENT_SECRET: "secret",
+      ALLOWED_REDIRECT_URIS: "https://auth.openai.com/oidc/callback",
+      ACCOUNT_DOMAIN: "example.com",
+      PRIVATE_JWK: JSON.stringify({ kty: "RSA", n: "abc", e: "AQAB" })
+    });
+    const service = new OidcService({ store, config });
+
+    assert.throws(
+      () => service.requirePrivateJwk(),
+      /PRIVATE_JWK 必.*包.*kid/
+    );
+  });
+
+  it("exchangeCode rejects expired authorization code", async () => {
+    const { store, config } = createService();
+    const pastNow = () => new Date("2020-01-01T00:00:00.000Z");
+    const service = new OidcService({ store, config, now: pastNow });
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "expired@example.com",
+      inviteCode: "JOIN"
+    });
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email"
+    });
+
+    const futureService = new OidcService({
+      store,
+      config,
+      now: () => new Date("2099-01-01T00:00:00.000Z")
+    });
+
+    await assert.rejects(
+      () =>
+        futureService.exchangeCode({
+          code: authCode.code,
+          clientId: "openai-client",
+          clientSecret: "secret",
+          redirectUri: "https://auth.openai.com/oidc/callback"
+        }),
+      /授權碼.*過/
+    );
+  });
+
+  it("exchangeCode rejects mismatched redirectUri", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "mismatch@example.com",
+      inviteCode: "JOIN"
+    });
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email"
+    });
+
+    await assert.rejects(
+      () =>
+        service.exchangeCode({
+          code: authCode.code,
+          clientId: "openai-client",
+          clientSecret: "secret",
+          redirectUri: "https://evil.example.com/callback"
+        }),
+      /授權碼.*求.*一/
+    );
+  });
+
+  it("exchangeCode validates PKCE code_verifier when code_challenge is present", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "pkce@example.com",
+      inviteCode: "JOIN"
+    });
+    const challenge = await createCodeVerifier("my-verifier-string");
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email",
+      codeChallenge: challenge,
+      codeChallengeMethod: "S256"
+    });
+
+    await assert.rejects(
+      () =>
+        service.exchangeCode({
+          code: authCode.code,
+          clientId: "openai-client",
+          clientSecret: "secret",
+          redirectUri: "https://auth.openai.com/oidc/callback",
+          codeVerifier: "wrong-verifier"
+        }),
+      /PKCE 驗.*失/
+    );
+  });
+
+  it("exchangeCode rejects missing PKCE verifier when challenge is set", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "pkce2@example.com",
+      inviteCode: "JOIN"
+    });
+    const challenge = await createCodeVerifier("verifier-value");
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email",
+      codeChallenge: challenge,
+      codeChallengeMethod: "S256"
+    });
+
+    await assert.rejects(
+      () =>
+        service.exchangeCode({
+          code: authCode.code,
+          clientId: "openai-client",
+          clientSecret: "secret",
+          redirectUri: "https://auth.openai.com/oidc/callback"
+        }),
+      /缺.*PKCE.*code_verifier/
+    );
+  });
+
+  it("exchangeCode succeeds with correct PKCE verifier", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "pkce-ok@example.com",
+      inviteCode: "JOIN"
+    });
+    const verifier = "my-correct-verifier-string";
+    const challenge = await createCodeVerifier(verifier);
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email",
+      codeChallenge: challenge,
+      codeChallengeMethod: "S256"
+    });
+
+    const token = await service.exchangeCode({
+      code: authCode.code,
+      clientId: "openai-client",
+      clientSecret: "secret",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      codeVerifier: verifier
+    });
+
+    assert.equal(token.token_type, "Bearer");
+    assert.ok(token.access_token);
+    assert.ok(token.id_token);
+  });
+
+  it("splitDisplayName uses email prefix when displayName is a single word", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    await inviteService.loginWithInvite({
+      email: "solo@example.com",
+      displayName: "Solo",
+      inviteCode: "JOIN"
+    });
+
+    const userInfo = await service.getUserInfo("solo@example.com");
+
+    assert.equal(userInfo.given_name, "Solo");
+    assert.equal(userInfo.family_name, "Solo");
+  });
+
+  it("splitDisplayName handles multi-word display names", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    await inviteService.loginWithInvite({
+      email: "multi@example.com",
+      displayName: "Jean Luc Picard",
+      inviteCode: "JOIN"
+    });
+
+    const userInfo = await service.getUserInfo("multi@example.com");
+
+    assert.equal(userInfo.given_name, "Jean");
+    assert.equal(userInfo.family_name, "Luc Picard");
+  });
+
+  it("id_token omits nonce claim when nonce is empty", async () => {
+    const { store, service, config } = createService();
+    await store.createInviteCode({ code: "JOIN", maxUses: 100 });
+    const inviteService = new InviteService(store, { accountDomain: config.accountDomain });
+    const user = await inviteService.loginWithInvite({
+      email: "nononce@example.com",
+      inviteCode: "JOIN"
+    });
+    const authCode = await service.createAuthorizationCode({
+      user,
+      clientId: "openai-client",
+      redirectUri: "https://auth.openai.com/oidc/callback",
+      scope: "openid email",
+      nonce: ""
+    });
+
+    const token = await service.exchangeCode({
+      code: authCode.code,
+      clientId: "openai-client",
+      clientSecret: "secret",
+      redirectUri: "https://auth.openai.com/oidc/callback"
+    });
+
+    const claims = await verifyJwt(token.id_token, JSON.parse(config.privateJwk));
+    assert.equal(claims.nonce, undefined);
+  });
 });
